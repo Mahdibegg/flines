@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Report source lines whose length exceeds a configurable character limit."""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+from typing import Iterator, TextIO
+
+
+RESET = "\033[0m"
+BOLD = "\033[1m"
+RED = "\033[31m"
+CYAN = "\033[36m"
+
+
+def supports_color(stream: TextIO) -> bool:
+    return stream.isatty() and os.environ.get("NO_COLOR") is None
+
+
+def iter_files(target: Path) -> Iterator[Path]:
+    """Yield regular files in deterministic order; recurse into directories."""
+    if target.is_file():
+        yield target
+    elif target.is_dir():
+        for base, dirs, names in os.walk(target, followlinks=False):
+            dirs[:] = sorted(d for d in dirs if not (Path(base) / d).is_symlink())
+            for name in sorted(names):
+                path = Path(base) / name
+                if path.is_file() and not path.is_symlink():
+                    yield path
+
+
+def inspect_file(path: Path, limit: int, color: bool, out: TextIO) -> tuple[int, int, bool]:
+    """Print matching lines; return (total lines, matching lines)."""
+    try:
+        # newline="" keeps line endings distinguishable; remove only terminators.
+        with path.open("r", encoding="utf-8", errors="replace", newline="") as handle:
+            total = matches = 0
+            for line_number, raw in enumerate(handle, 1):
+                total += 1
+                line = raw.removesuffix("\n").removesuffix("\r")
+                length = len(line)
+                if length <= limit:
+                    continue
+                matches += 1
+                prefix, overflow = line[:limit], line[limit:]
+                if color:
+                    rendered = f"{prefix}{RED}{overflow}{RESET}"
+                else:
+                    rendered = line
+                print(f"\tLine {line_number} | Char {length}", file=out)
+                # The surrounding single quotes are presentation delimiters and
+                # deliberately remain uncoloured.
+                print(f"\t'{rendered}'", file=out)
+            return total, matches, False
+    except (OSError, UnicodeError) as exc:
+        print(f"flines: cannot read {path}: {exc}", file=sys.stderr)
+        return 0, 0, True
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="flines",
+        description="Find lines longer than a character limit in a file or directory.",
+    )
+    parser.add_argument("-n", "--number", type=int, required=True, metavar="N",
+                        help="maximum allowed line length (must be >= 0)")
+    parser.add_argument("path", type=Path, help="file or directory to inspect")
+    parser.add_argument("--color", choices=("auto", "always", "never"), default="auto",
+                        help="colored output (default: auto; respects NO_COLOR)")
+    parser.add_argument("--version", action="version", version="flines 1.0.0")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.number < 0:
+        print("flines: -n/--number must be zero or greater", file=sys.stderr)
+        return 2
+    target: Path = args.path.expanduser()
+    if not target.exists():
+        print(f"flines: path does not exist: {target}", file=sys.stderr)
+        return 2
+    if not (target.is_file() or target.is_dir()):
+        print(f"flines: not a regular file or directory: {target}", file=sys.stderr)
+        return 2
+
+    had_error = False
+    use_color = args.color == "always" or (
+        args.color == "auto" and supports_color(sys.stdout)
+    )
+    print(f"Searching {target}...")
+    for path in iter_files(target):
+        total, matches, file_error = inspect_file(path, args.number, use_color, sys.stdout)
+        had_error = had_error or file_error
+        if matches:
+            heading = f"{BOLD}{path}{RESET}" if use_color else str(path)
+            print(f"{heading} | {matches} lines found...")
+    return 1 if had_error else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
